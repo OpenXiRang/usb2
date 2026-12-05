@@ -1,26 +1,19 @@
 # usb2
 
-USB 2.0 device and host controller.
+基于 BH（`Usb2Proto.bs`）与 BSV（`Usb2.bsv`）的可配置 USB 2.0 控制器。
 
-![maturity](https://img.shields.io/badge/maturity-planned-lightgrey) ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0%20OR%20MulanPSL--2.0-blue)
+## 特性与参数
 
-Part of the [Tape-Out](https://github.com/Tape-Out) IP library: Bluespec IP over the
-bus-neutral contracts in [`hwcore`](https://github.com/Tape-Out/hwcore), assembled by
-[`xirang`](https://github.com/Tape-Out/xirang). Maturity runs `planned` -> `simulated` ->
-`fpga-proven` -> `asic-ready` -> `silicon-proven`.
+- `mode`: `device` / `host` / `otg`
+- `phy`: `fs`（全速 D+/D-/OE/pullup）/ `ulpi`（8 位 60 MHz ULPI）
+- `endpoints`: 1–16
+- `fifoDepth`: 4–64
+- `sof`: 可选 1 ms SOF 帧计数器与中断
+- 控制面：`RegIf#(8, 32)`（默认可包装为 APB4）
 
-## Status
+## ICS55 PLL 时钟配方
 
-Planned, not started. Work starts once the external PHY for the ULPI interface is chosen.
+配合 `pdk/ics55/pll.yaml` 中的 `PLL_TOP` 宏：
 
-## License
-
-任选其一：
-
-- [MIT](LICENSE-MIT)
-- [Apache 2.0](LICENSE-APACHE)
-- [木兰宽松许可证 第2版](LICENSE-MULAN)
-
-`SPDX-License-Identifier: MIT OR Apache-2.0 OR MulanPSL-2.0`
-
-除非另行说明，你提交的贡献按上述三者同时授权，不附加其他条件。
+- 全速 48 MHz：`usb2_fs_48m`（24 MHz 参考 × N=32，VCO 768 MHz，OD=/8 得 96 MHz 后二分频）
+- ULPI 60 MHz：`usb2_ulpi_60m`（20 MHz 参考 × N=48，VCO 960 MHz，OD=/8 得 120 MHz 后二分频）
