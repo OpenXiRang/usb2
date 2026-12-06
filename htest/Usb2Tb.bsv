@@ -97,6 +97,10 @@ module mkUsb2Tb(Empty);
         bad <= True;
       end
     endaction
+    regRd(8'hF4);
+    action if (rdV != 32'h0600_0030) begin $display("FAIL arch_id=%08h", rdV); bad <= True; end endaction
+    regRd(8'hFC);
+    action if (rdV != 32'h0003_0000) begin $display("FAIL version=%08h", rdV); bad <= True; end endaction
 
     // 使能控制器、拉高 pullup、开启 tx_done 中断
     regWr(8'h04, 32'h00000005);
@@ -127,6 +131,13 @@ module mkUsb2Tb(Empty);
         bad <= True;
       end
     endaction
+
+    // irq_set 注入测试
+    regWr(8'hF0, 32'h00000002);
+    delay(2);
+    action if (!dut.irq) begin $display("FAIL irq_set did not raise irq"); bad <= True; end endaction
+    regWr(8'h14, 32'h00000002);
+    delay(2);
     action
       if (!seenTxOe) begin
         $display("FAIL PHY tx output never asserted");

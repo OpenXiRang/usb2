@@ -53,7 +53,7 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
       Add#(_a, 8, aw),
       Add#(_w0, 1, dw), Add#(_w1, 11, dw), Add#(_w2, 2, dw),
       Add#(_w3, 32, dw), Add#(_w4, 4, dw), Add#(_w5, 6, dw),
-      Add#(_w6, 7, dw), Add#(_w7, 8, dw),
+      Add#(_w6, 7, dw), Add#(_w7, 8, dw), Add#(_w8, 5, dw),
       Add#(_ep, 1, endpoints),
       Add#(_fd, 1, fifoDepth)
     );
@@ -140,6 +140,11 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
     rg.int_stat_bus_rst_in(stBusRst[0]);
     rg.int_stat_err_in(stErr[0]);
 
+    Bit#(2) modeBits = (cfg.mode == "otg") ? 2'd2 : ((cfg.mode == "host") ? 2'd1 : 2'd0);
+    rg.arch_id_in(32'h0600_0030);
+    rg.cap_in({27'b0, pack(cfg.stream), pack(cfg.sof), pack(isUlpi), modeBits});
+    rg.version_in(32'h0003_0000);
+
     if (cfg.sof) rg.frame_num_frame_in(frameCnt);
   endrule
 
@@ -156,11 +161,19 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
   rule sw_latch_ulpi (rg.phy_ctrl_reg_go_wr);
     ulpiGoPend[1] <= True;
   endrule
-  rule sw_w1c_sof (rg.int_stat_sof_wr);         stSof[1]    <= 0; endrule
-  rule sw_w1c_txd (rg.int_stat_tx_done_wr);     stTxDone[1] <= 0; endrule
-  rule sw_w1c_rxd (rg.int_stat_rx_done_wr);     stRxDone[1] <= 0; endrule
-  rule sw_w1c_rst (rg.int_stat_bus_rst_wr);     stBusRst[1] <= 0; endrule
-  rule sw_w1c_err (rg.int_stat_err_wr);         stErr[1]    <= 0; endrule
+  rule sw_int_ctl (rg.int_stat_sof_wr || rg.int_stat_tx_done_wr || rg.int_stat_rx_done_wr
+                || rg.int_stat_bus_rst_wr || rg.int_stat_err_wr || rg.irq_set_wr);
+    if (rg.int_stat_sof_wr)     stSof[1]    <= 0;
+    else if (rg.irq_set_wr && rg.irq_set_wr_val[0] == 1) stSof[1] <= 1;
+    if (rg.int_stat_tx_done_wr) stTxDone[1] <= 0;
+    else if (rg.irq_set_wr && rg.irq_set_wr_val[1] == 1) stTxDone[1] <= 1;
+    if (rg.int_stat_rx_done_wr) stRxDone[1] <= 0;
+    else if (rg.irq_set_wr && rg.irq_set_wr_val[2] == 1) stRxDone[1] <= 1;
+    if (rg.int_stat_bus_rst_wr) stBusRst[1] <= 0;
+    else if (rg.irq_set_wr && rg.irq_set_wr_val[3] == 1) stBusRst[1] <= 1;
+    if (rg.int_stat_err_wr)     stErr[1]    <= 0;
+    else if (rg.irq_set_wr && rg.irq_set_wr_val[4] == 1) stErr[1] <= 1;
+  endrule
 
   rule tx_rx_step;
     // TX/RX FIFO 与软件缓存同步
