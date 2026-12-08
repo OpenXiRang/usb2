@@ -14,7 +14,8 @@ module mkUsb2Tb(Empty);
     mode: cfgMode,
     phy: cfgPhy,
     sof: cfgSof,
-    stream: cfgStream
+    stream: cfgStream,
+    hostBridge: cfgHostBridge
   });
 
   Reg#(Bit#(32)) rdV <- mkConfigReg(0);
@@ -24,6 +25,8 @@ module mkUsb2Tb(Empty);
   rule feed_phy;
     dut.pins.fs_in(1, 0);
     dut.pins.ulpi_in(8'h00, False, True);
+    dut.mgr.ready(True);
+    dut.mgr.resp(dut.mgr.valid, RegRsp { rdata: 32'hCAFE_BEEF, err: False });
     if (dut.pins.oe || dut.pins.ulpi_stp) seenTxOe <= True;
   endrule
 

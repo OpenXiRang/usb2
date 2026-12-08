@@ -40,6 +40,9 @@ features:
   stream:
     type: bool
     default: false
+  hostBridge:
+    type: bool
+    default: false
 params:
   endpoints:
     type: int
@@ -59,6 +62,11 @@ emit:
     pins:
       - name: pins
         type: Usb2Pins
+      - name: mgr
+        type: RegManager
+        targs: [32, 32]
+        when:
+          hostBridge: true
   - kind: verilog-flat
     bus: apb4
 deps:

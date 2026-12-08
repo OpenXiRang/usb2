@@ -14,6 +14,7 @@ mode = k.get("mode", "device")
 phy = k.get("phy", "fs")
 sof = "True" if k.get("sof", True) else "False"
 stream = "True" if k.get("stream", False) else "False"
+hb = "True" if k.get("hostBridge", False) else "False"
 ep = int(k.get("endpoints", 4))
 fd = int(k.get("fifoDepth", 16))
 
@@ -23,6 +24,7 @@ fd = int(k.get("fifoDepth", 16))
     f'String cfgPhy = "{phy}";\n'
     f"Bool cfgSof = {sof};\n"
     f"Bool cfgStream = {stream};\n"
+    f"Bool cfgHostBridge = {hb};\n"
     f"typedef {ep} ENDPOINTS;\n"
     f"typedef {fd} FIFO_DEPTH;\n\n"
     "endpackage\n",

@@ -12,6 +12,7 @@ typedef struct {
   String phy;
   Bool   sof;
   Bool   stream;
+  Bool   hostBridge;
 } Usb2Cfg;
 
 interface Usb2Pins;
@@ -36,6 +37,7 @@ interface Usb2Ifc#(numeric type aw, numeric type dw,
                    numeric type endpoints, numeric type fifoDepth);
   interface RegIf#(aw, dw) regs;
   interface Usb2Pins       pins;
+  interface RegManager#(32, 32) mgr;
   (* always_ready *) method Bool irq;
 endinterface
 
@@ -44,8 +46,12 @@ typedef enum {
 } TxState deriving (Bits, Eq, FShow);
 
 typedef enum {
-  RxIdle, RxPid, RxBody, RxDone
+  RxIdle, RxSync, RxPid, RxBody, RxDone
 } RxState deriving (Bits, Eq, FShow);
+
+typedef enum {
+  HbIdle, HbReq, HbWaitRsp
+} HbState deriving (Bits, Eq, FShow);
 
 module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
     provisos (
@@ -114,6 +120,25 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
   Reg#(Bit#(1))  crcErrR  <- mkReg(0);
   Reg#(Bit#(4))  se0Cnt   <- mkReg(0);
   Reg#(Bit#(1))  prevDp   <- mkReg(1);
+  Reg#(Bit#(1))  rxNrzi   <- mkReg(1);
+  Reg#(Bit#(3))  rxOnes   <- mkReg(0);
+  Reg#(Bit#(3))  rxBitIdx <- mkReg(0);
+  Reg#(Bit#(8))  rxByteR  <- mkReg(0);
+
+  // hostBridge RegManager 状态机
+  Reg#(HbState)  hbSt     <- mkReg(HbIdle);
+  Reg#(Bit#(4))  hbIdx    <- mkReg(0);
+  Reg#(Bit#(8))  hbCmd    <- mkReg(0);
+  Reg#(Bit#(32)) hbAddr   <- mkReg(0);
+  Reg#(Bit#(32)) hbWdata  <- mkReg(0);
+  Reg#(Bool)     hbReqV   <- mkReg(False);
+  Reg#(RegReq#(32, 32)) hbReqR <- mkReg(unpack(0));
+  Wire#(Bool)           hbRdy  <- mkDWire(False);
+  Wire#(Bool)           hbRspV <- mkDWire(False);
+  Wire#(RegRsp#(32))    hbRspX <- mkDWire(unpack(0));
+  Reg#(Bool)            hbRxPop[2] <- mkCReg(2, False);
+  Reg#(Maybe#(Bit#(8))) hbTxBuf[2] <- mkCReg(2, tagged Invalid);
+  Reg#(Bool)            hbTxStart[2] <- mkCReg(2, False);
 
   rule update_regs;
     rg.id_in(32'h55534232);
@@ -182,10 +207,15 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
       txPidR <= p;
       txLastR <= l;
       swTxBuf[0] <= tagged Invalid;
+    end else if (hbTxBuf[1] matches tagged Valid .hd) begin
+      if (txFifo.notFull) txFifo.enq(hd);
+      txPidR <= 4'b0011;
+      hbTxBuf[1] <= tagged Invalid;
     end
-    if (swRxPop[0]) begin
+    if (swRxPop[0] || hbRxPop[1]) begin
       if (rxFifo.notEmpty) rxFifo.deq;
       swRxPop[0] <= False;
+      hbRxPop[1] <= False;
     end
 
     // SOF 与 SE0 复位检测
@@ -235,9 +265,10 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
                           ? rg.phy_ctrl_reg_wdata
                           : {2'b11, rg.phy_ctrl_reg_addr};
             end
-          end else if (txStartPend[0]) begin
+          end else if (txStartPend[0] || hbTxStart[1]) begin
             txStartPend[0] <= False;
-            if (rg.ctrl_en == 1) begin
+            hbTxStart[1] <= False;
+            if (rg.ctrl_en == 1 || cfg.hostBridge) begin
               txSt <= TxSync;
               txBitIdx <= 0;
               txCrcR <= 16'hFFFF;
@@ -416,12 +447,55 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
       end else if (rxSt == RxBody && isUlpi && !ulpiDirW) begin
         stRxDone[0] <= 1;
         rxSt <= RxIdle;
-      end else if (!isUlpi && rg.ctrl_en == 1 && !oeR) begin
-        if (rxSt == RxIdle && prevDp == 1 && fsDpW == 0 && fsDmW == 1) begin
-          rxSt <= RxPid;
-        end else if (rxSt == RxPid && fsDpW == 0 && fsDmW == 0) begin
+      end else if (!isUlpi && (rg.ctrl_en == 1 || cfg.hostBridge) && !oeR) begin
+        Bool fsSe0 = (fsDpW == 0 && fsDmW == 0);
+        if (rxSt == RxIdle) begin
+          if (prevDp == 1 && fsDpW == 0 && fsDmW == 1) begin
+            rxSt <= RxSync;
+            rxNrzi <= 0;
+            rxOnes <= 0;
+            rxBitIdx <= 1;
+            rxByteR <= 8'h00;
+          end
+        end else if (fsSe0) begin
           stRxDone[0] <= 1;
           rxSt <= RxIdle;
+        end else begin
+          Bit#(1) decBit = nrziDecodeBit(rxNrzi, fsDpW);
+          rxNrzi <= fsDpW;
+          Bool isStuff = (rxOnes == 3'd6);
+          if (isStuff) begin
+            rxOnes <= 0;
+          end else begin
+            rxOnes <= (decBit == 1) ? (rxOnes + 1) : 0;
+            Bit#(8) nxtByte = {decBit, rxByteR[7:1]};
+            rxByteR <= nxtByte;
+            if (rxBitIdx == 3'd7) begin
+              rxBitIdx <= 0;
+              if (rxSt == RxSync) begin
+                rxSt <= RxPid;
+              end else if (rxSt == RxPid) begin
+                if (pidValid(nxtByte)) begin
+                  rxPidR <= nxtByte[3:0];
+                  rxCrcR <= 16'hFFFF;
+                  rxErrR <= 0;
+                  crcErrR <= 0;
+                  rxSt <= RxBody;
+                end else begin
+                  rxErrR <= 1;
+                  stErr[0] <= 1;
+                  rxSt <= RxIdle;
+                end
+              end else if (rxSt == RxBody) begin
+                if (rxFifo.notFull) begin
+                  rxFifo.enq(tuple2(rxPidR, nxtByte));
+                  rxCrcR <= crc16Byte(rxCrcR, nxtByte);
+                end
+              end
+            end else begin
+              rxBitIdx <= rxBitIdx + 1;
+            end
+          end
         end
       end
 
@@ -434,6 +508,66 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
         // 已配置设备状态关联
       end
     end
+  endrule
+
+
+
+  rule host_bridge_step (cfg.hostBridge);
+    case (hbSt)
+      HbIdle: begin
+        if (rxFifo.notEmpty && !hbRxPop[0]) begin
+          match {.p, .b} = rxFifo.first;
+          hbRxPop[0] <= True;
+          if (p == 4'b0011 || p == 4'b1011) begin
+            case (hbIdx)
+              4'd0: begin hbCmd <= b; hbIdx <= 1; end
+              4'd1: begin hbAddr <= {hbAddr[31:8], b}; hbIdx <= 2; end
+              4'd2: begin hbAddr <= {hbAddr[31:16], b, hbAddr[7:0]}; hbIdx <= 3; end
+              4'd3: begin hbAddr <= {hbAddr[31:24], b, hbAddr[15:0]}; hbIdx <= 4; end
+              4'd4: begin
+                Bit#(32) fullA = {b, hbAddr[23:0]};
+                hbAddr <= fullA;
+                if (hbCmd == 8'h02) begin
+                  hbReqR <= RegReq { addr: fullA, write: False, wdata: 0, wstrb: 0 };
+                  hbReqV <= True;
+                  hbSt <= HbReq;
+                  hbIdx <= 0;
+                end else begin
+                  hbIdx <= 5;
+                end
+              end
+              4'd5: begin hbWdata <= {hbWdata[31:8], b}; hbIdx <= 6; end
+              4'd6: begin hbWdata <= {hbWdata[31:16], b, hbWdata[7:0]}; hbIdx <= 7; end
+              4'd7: begin hbWdata <= {hbWdata[31:24], b, hbWdata[15:0]}; hbIdx <= 8; end
+              4'd8: begin
+                Bit#(32) fullD = {b, hbWdata[23:0]};
+                hbWdata <= fullD;
+                hbReqR <= RegReq { addr: hbAddr, write: (hbCmd == 8'h01), wdata: fullD, wstrb: 4'hF };
+                hbReqV <= True;
+                hbSt <= HbReq;
+                hbIdx <= 0;
+              end
+              default: hbIdx <= 0;
+            endcase
+          end
+        end
+      end
+      HbReq: begin
+        if (hbRdy) begin
+          hbReqV <= False;
+          hbSt <= HbWaitRsp;
+        end
+      end
+      HbWaitRsp: begin
+        if (hbRspV) begin
+          if (hbCmd == 8'h02) begin
+            hbTxBuf[0] <= tagged Valid hbRspX.rdata[7:0];
+            hbTxStart[0] <= True;
+          end
+          hbSt <= HbIdle;
+        end
+      end
+    endcase
   endrule
 
   interface RegIf regs = rg.regs;
@@ -453,6 +587,18 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
       ulpiDatW <= data;
       ulpiDirW <= dir;
       ulpiNxtW <= nxt;
+    endmethod
+  endinterface
+
+  interface RegManager mgr;
+    method Bool valid = hbReqV;
+    method RegReq#(32, 32) req = hbReqR;
+    method Action ready(Bool x);
+      hbRdy <= x;
+    endmethod
+    method Action resp(Bool v, RegRsp#(32) x);
+      hbRspV <= v;
+      hbRspX <= x;
     endmethod
   endinterface
 
