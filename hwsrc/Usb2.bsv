@@ -555,7 +555,15 @@ module mkUsb2#(Usb2Cfg cfg)(Usb2Ifc#(aw, dw, endpoints, fifoDepth))
       HbReq: begin
         if (hbRdy) begin
           hbReqV <= False;
-          hbSt <= HbWaitRsp;
+          if (hbRspV) begin
+            if (hbCmd == 8'h02) begin
+              hbTxBuf[0] <= tagged Valid hbRspX.rdata[7:0];
+              hbTxStart[0] <= True;
+            end
+            hbSt <= HbIdle;
+          end else begin
+            hbSt <= HbWaitRsp;
+          end
         end
       end
       HbWaitRsp: begin
